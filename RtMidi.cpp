@@ -5290,6 +5290,8 @@ int MidiOutWinUWP::sendMessage(const unsigned char* message, size_t size)
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cwchar>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -7286,33 +7288,68 @@ RtMidi::RtMidiApiAvailability RtMidi::checkApiAvailability( RtMidi::Api api )
 // name table. Which one is shown depends on the naming setting and on any name
 // the user gave the port; these add the rest after the one shown.
 // ---------------------------------------------------------------------------
-static void wms_append_table_names(std::wstring const& device_id, uint8_t group,
-                                   Midi1PortFlow flow, std::wstring const& shown,
-                                   std::vector<std::string>& names)
+struct WmsNameRow
 {
+    uint8_t       group = 0;
+    Midi1PortFlow flow = Midi1PortFlow::MidiMessageSource;
+    std::wstring  names[3]; // new-style, legacy-compatible, custom
+};
+
+// False, with rows empty, if the endpoint could not be read.
+static bool wms_read_name_table(std::wstring const& device_id, std::vector<WmsNameRow>& rows)
+{
+    rows.clear();
     try
     {
         auto ep = MidiEndpointDeviceInformation::CreateFromEndpointDeviceId(winrt::hstring(device_id));
         if (!ep)
-            return;
+            return false;
         for (auto const& row : ep.GetNameTable())
         {
-            if (row.Group().Index() != group || row.Flow() != flow)
-                continue;
-            for (winrt::hstring const& name : { row.NewStyleName(), row.LegacyCompatibleName(), row.CustomName() })
-            {
-                if (name.empty() || static_cast<std::wstring_view>(name) == shown)
-                    continue;
-                std::string utf8 = wstring_to_utf8(static_cast<std::wstring_view>(name));
-                if (std::find(names.begin(), names.end(), utf8) == names.end())
-                    names.push_back(std::move(utf8));
-            }
-            return;
+            WmsNameRow r;
+            r.group = row.Group().Index();
+            r.flow = row.Flow();
+            r.names[0] = std::wstring(row.NewStyleName());
+            r.names[1] = std::wstring(row.LegacyCompatibleName());
+            r.names[2] = std::wstring(row.CustomName());
+            rows.push_back(std::move(r));
         }
+        return true;
     }
     catch (winrt::hresult_error const&)
     {
+        rows.clear();
+        return false;
     }
+}
+
+static void wms_append_row_names(std::vector<WmsNameRow> const& rows, uint8_t group,
+                                 Midi1PortFlow flow, std::wstring const& shown,
+                                 std::vector<std::string>& names)
+{
+    for (WmsNameRow const& row : rows)
+    {
+        if (row.group != group || row.flow != flow)
+            continue;
+        for (std::wstring const& name : row.names)
+        {
+            if (name.empty() || name == shown)
+                continue;
+            std::string utf8 = wstring_to_utf8(name);
+            if (std::find(names.begin(), names.end(), utf8) == names.end())
+                names.push_back(std::move(utf8));
+        }
+        return;
+    }
+}
+
+static void wms_append_table_names(std::wstring const& device_id, uint8_t group,
+                                   Midi1PortFlow flow, std::wstring const& shown,
+                                   std::vector<std::string>& names)
+{
+    std::vector<WmsNameRow> rows;
+    if (wms_read_name_table(device_id, rows))
+        wms_append_row_names(rows, group, flow, shown, names);
 }
 
 static std::vector<std::string> wms_port_names(MidiApi& api, void* api_data, unsigned int portNumber, Midi1PortFlow flow)
@@ -7347,46 +7384,168 @@ std::vector<std::string> MidiOutWinMidi2::getPortNames(unsigned int portNumber)
 // With Windows MIDI Services running, it provides WinMM's ports and numbers them
 // as WinMM does. The name is checked as well, in case a port came or went in
 // between; WinMM cuts names to MAXPNAMELEN - 1 characters.
+//
+// FindAll() takes a good fraction of a second, so its result and the endpoints'
+// name tables are cached per flow. The cache is rebuilt when WinMM's list (names
+// and device interface paths) changes, and expires after 10 s because a rename in
+// the Windows MIDI settings need not change that list (1 s if WMS was behind WinMM).
+
+#ifndef DRV_QUERYDEVICEINTERFACE
+#define DRV_QUERYDEVICEINTERFACE     (0x0800 + 12) // mmddk.h: DRV_RESERVED + 12
+#endif
+#ifndef DRV_QUERYDEVICEINTERFACESIZE
+#define DRV_QUERYDEVICEINTERFACESIZE (0x0800 + 13) // mmddk.h: DRV_RESERVED + 13
+#endif
+
+struct WinMMPortId
+{
+    std::wstring name;
+    std::wstring interface_path; // empty if the driver does not report one
+    bool operator==(WinMMPortId const& o) const { return name == o.name && interface_path == o.interface_path; }
+    bool operator!=(WinMMPortId const& o) const { return !(*this == o); }
+};
+
+static std::wstring winmm_interface_path(UINT id, bool input)
+{
+    ULONG bytes = 0;
+    MMRESULT r = input
+        ? midiInMessage(reinterpret_cast<HMIDIIN>(static_cast<UINT_PTR>(id)), DRV_QUERYDEVICEINTERFACESIZE,
+                        reinterpret_cast<DWORD_PTR>(&bytes), 0)
+        : midiOutMessage(reinterpret_cast<HMIDIOUT>(static_cast<UINT_PTR>(id)), DRV_QUERYDEVICEINTERFACESIZE,
+                         reinterpret_cast<DWORD_PTR>(&bytes), 0);
+    if (r != MMSYSERR_NOERROR || bytes < sizeof(wchar_t))
+        return std::wstring();
+
+    std::wstring path(bytes / sizeof(wchar_t), L'\0');
+    r = input
+        ? midiInMessage(reinterpret_cast<HMIDIIN>(static_cast<UINT_PTR>(id)), DRV_QUERYDEVICEINTERFACE,
+                        reinterpret_cast<DWORD_PTR>(&path[0]), bytes)
+        : midiOutMessage(reinterpret_cast<HMIDIOUT>(static_cast<UINT_PTR>(id)), DRV_QUERYDEVICEINTERFACE,
+                         reinterpret_cast<DWORD_PTR>(&path[0]), bytes);
+    if (r != MMSYSERR_NOERROR)
+        return std::wstring();
+    path.resize(wcsnlen(path.c_str(), path.size()));
+    return path;
+}
+
+// WinMM's current list for one flow, indexed by port number.
+static std::vector<WinMMPortId> winmm_port_ids(bool input)
+{
+    std::vector<WinMMPortId> ids;
+    const UINT count = input ? midiInGetNumDevs() : midiOutGetNumDevs();
+    ids.reserve(count);
+    for (UINT i = 0; i < count; ++i)
+    {
+        WinMMPortId id;
+        if (input)
+        {
+            MIDIINCAPSW caps;
+            if (midiInGetDevCapsW(i, &caps, sizeof(caps)) == MMSYSERR_NOERROR)
+                id.name = caps.szPname;
+        }
+        else
+        {
+            MIDIOUTCAPSW caps;
+            if (midiOutGetDevCapsW(i, &caps, sizeof(caps)) == MMSYSERR_NOERROR)
+                id.name = caps.szPname;
+        }
+        id.interface_path = winmm_interface_path(i, input);
+        ids.push_back(std::move(id));
+    }
+    return ids;
+}
+
+struct WmsLegacyPort
+{
+    std::wstring name;
+    std::wstring endpoint_id;
+    uint8_t      group = 0;
+};
+
+struct WmsLegacyPortCache
+{
+    bool valid = false;
+    std::chrono::steady_clock::time_point built;
+    std::vector<WinMMPortId> winmm_ids;                          // the list it was built against
+    std::map<uint32_t, WmsLegacyPort> ports;                     // by WinMM port number
+    std::map<std::wstring, std::vector<WmsNameRow>> name_tables; // by endpoint id, filled on use; empty if unreadable
+};
+
+static const std::chrono::seconds wms_legacy_cache_lifetime(10);
+static const std::chrono::seconds wms_legacy_cache_lifetime_behind(1); // WMS hadn't caught up with WinMM
+static std::mutex wms_legacy_cache_mutex;
+static WmsLegacyPortCache wms_legacy_cache[2]; // [0] input, [1] output
+
+static bool wms_legacy_name_matches(std::wstring const& wms_name, std::wstring const& winmm_name)
+{
+    return wms_name == winmm_name
+        || (winmm_name.size() == MAXPNAMELEN - 1 && wms_name.compare(0, winmm_name.size(), winmm_name) == 0);
+}
+
 static void wms_append_winmm_names(unsigned int portNumber, Midi1PortFlow flow,
                                    std::vector<std::string>& names)
 {
-    std::wstring winmm_name;
-    if (flow == Midi1PortFlow::MidiMessageSource)
-    {
-        MIDIINCAPSW caps;
-        if (midiInGetDevCapsW(portNumber, &caps, sizeof(caps)) != MMSYSERR_NOERROR)
-            return;
-        winmm_name = caps.szPname;
-    }
-    else
-    {
-        MIDIOUTCAPSW caps;
-        if (midiOutGetDevCapsW(portNumber, &caps, sizeof(caps)) != MMSYSERR_NOERROR)
-            return;
-        winmm_name = caps.szPname;
-    }
-
     if (!wms_runtime_available())
         return;
 
-    try
+    const bool input = flow == Midi1PortFlow::MidiMessageSource;
+    std::vector<WinMMPortId> ids = winmm_port_ids(input);
+    if (portNumber >= ids.size() || ids[portNumber].name.empty())
+        return;
+
+    std::lock_guard<std::mutex> lock(wms_legacy_cache_mutex);
+    WmsLegacyPortCache& cache = wms_legacy_cache[input ? 0 : 1];
+    const auto now = std::chrono::steady_clock::now();
+    if (!cache.valid || cache.winmm_ids != ids || now - cache.built > wms_legacy_cache_lifetime)
     {
-        for (auto const& port : MidiLegacyPortDeviceInformation::FindAll(flow))
+        cache = WmsLegacyPortCache();
+        try
         {
-            if (port.Number() != portNumber)
-                continue;
-            const std::wstring name(port.Name());
-            const bool same = name == winmm_name
-                || (winmm_name.size() == MAXPNAMELEN - 1 && name.compare(0, winmm_name.size(), winmm_name) == 0);
-            if (same)
-                wms_append_table_names(std::wstring(port.AssociatedEndpointDeviceId()),
-                                       port.Group().Index(), flow, name, names);
+            for (auto const& port : MidiLegacyPortDeviceInformation::FindAll(flow))
+            {
+                WmsLegacyPort p;
+                p.name = std::wstring(port.Name());
+                p.endpoint_id = std::wstring(port.AssociatedEndpointDeviceId());
+                p.group = port.Group().Index();
+                cache.ports[port.Number()] = std::move(p);
+            }
+        }
+        catch (winrt::hresult_error const&)
+        {
+            cache = WmsLegacyPortCache(); // stays invalid, so the next call tries again
             return;
         }
+        // A WinMM port without caps is a removed device WinMM still lists; its list
+        // changes (and rebuilds this) when it catches up, so that isn't WMS behind.
+        bool behind = false, winmm_stale = false;
+        for (std::size_t i = 0; i < ids.size(); ++i)
+        {
+            auto found = cache.ports.find(static_cast<uint32_t>(i));
+            winmm_stale = winmm_stale || ids[i].name.empty();
+            behind = behind || found == cache.ports.end() || !wms_legacy_name_matches(found->second.name, ids[i].name);
+        }
+        behind = behind && !winmm_stale;
+        cache.winmm_ids = std::move(ids);
+        cache.built = behind ? now - wms_legacy_cache_lifetime + wms_legacy_cache_lifetime_behind : now;
+        cache.valid = true;
     }
-    catch (winrt::hresult_error const&)
+
+    auto it = cache.ports.find(portNumber);
+    if (it == cache.ports.end())
+        return;
+    WmsLegacyPort const& port = it->second;
+    std::wstring const& winmm_name = cache.winmm_ids[portNumber].name;
+    if (!wms_legacy_name_matches(port.name, winmm_name))
+        return;
+
+    auto table = cache.name_tables.find(port.endpoint_id);
+    if (table == cache.name_tables.end())
     {
+        std::vector<WmsNameRow> rows;
+        wms_read_name_table(port.endpoint_id, rows); // a failure stays empty until the next rebuild
+        table = cache.name_tables.emplace(port.endpoint_id, std::move(rows)).first;
     }
+    wms_append_row_names(table->second, port.group, flow, port.name, names);
 }
 
 std::vector<std::string> MidiInWinMM :: getPortNames( unsigned int portNumber )
